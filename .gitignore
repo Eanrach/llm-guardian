@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+/payload-stage/
+/payload.zip
+/.cargo/registry/
+/.cargo/git/
+
+# Local dev / test homes and temporary installs
+/devhome/
+/devhome_ext/
+/testinstall/
+/gui_install_test/
+/installed/
+/logs/
+
+# Local build logs and crash logs
+/*.log
+!README.md
+
+# Release binaries are attached to GitHub Releases, not committed
+/dist/
+/tools/innosetup/
+/tools/innosetup-*.exe
+/tools/*.exe
+/tools/autostart_repro.ps1
+
+# OS/editor
+Thumbs.db
+desktop.ini
+.DS_Store

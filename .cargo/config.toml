@@ -1,0 +1,4 @@
+# Build a fully self-contained executable: statically link the C runtime so the
+# installed .exe does not require the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

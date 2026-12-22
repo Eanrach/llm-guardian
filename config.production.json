@@ -1,0 +1,142 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 11435,
+  "gpu": {
+    "nvidia_smi": "C:\\Windows\\System32\\nvidia-smi.exe"
+  },
+  "upstream": {
+    "url": "http://127.0.0.1:11436",
+    "ollama_exe": "",
+    "models_dir": "",
+    "start_timeout_seconds": 90,
+    "env": {
+      "OLLAMA_HOST": "127.0.0.1:11436",
+      "OLLAMA_MAX_LOADED_MODELS": "1",
+      "OLLAMA_NUM_PARALLEL": "1",
+      "OLLAMA_KEEP_ALIVE": "40m",
+      "OLLAMA_CONTEXT_LENGTH": "8192"
+    }
+  },
+  "models": {
+    "quality": {
+      "name": "qwen3.5:9b",
+      "gpu": true,
+      "num_ctx": 8192
+    },
+    "balanced": {
+      "name": "qwen3.5:4b",
+      "gpu": true,
+      "num_ctx": 8192
+    },
+    "cpu": {
+      "name": "qwen3.5:4b-cpu",
+      "gpu": false,
+      "num_ctx": 8192
+    }
+  },
+  "auto_model_ids": [
+    "auto",
+    "local-auto",
+    "guardian/auto"
+  ],
+  "default_think": false,
+  "policy": {
+    "quality_min_available_gib": 8.5,
+    "balanced_min_available_gib": 5.5
+  },
+  "ttl": {
+    "normal_idle_seconds": 1800,
+    "gaming_idle_seconds": 180,
+    "reaper_interval_seconds": 2.0
+  },
+  "queue": {
+    "max_pending": 64,
+    "max_wait_seconds": 1800
+  },
+  "request": {
+    "load_timeout_seconds": 420,
+    "inference_timeout_seconds": 600,
+    "max_body_bytes": 16777216,
+    "unload_wait_seconds": 12
+  },
+  "game_watch": {
+    "enabled": true,
+    "poll_seconds": 2.0,
+    "exit_grace_seconds": 15.0,
+    "include_steam_libraries": true,
+    "extra_dirs": [
+      "D:\\Games"
+    ],
+    "extra_process_names": [
+      "League of Legends.exe",
+      "VALORANT-Win64-Shipping.exe",
+      "GenshinImpact.exe",
+      "YuanShen.exe",
+      "StarRail.exe",
+      "ZenlessZoneZero.exe",
+      "WutheringWave.exe",
+      "GTA5.exe",
+      "RDR2.exe",
+      "Cyberpunk2077.exe",
+      "eldenring.exe",
+      "MonsterHunterWilds.exe",
+      "tslgame.exe",
+      "r5apex.exe",
+      "overwatch.exe",
+      "cs2.exe",
+      "dota2.exe",
+      "Minecraft.Windows.exe"
+    ],
+    "exclude_names": [
+      "steam.exe",
+      "steamwebhelper.exe",
+      "steamservice.exe",
+      "steamerrorreporter.exe",
+      "epicgameslauncher.exe",
+      "epicwebhelper.exe",
+      "wallpaper_engine.exe",
+      "wallpaper32.exe",
+      "wallpaper64.exe",
+      "losslessscaling.exe",
+      "blender.exe",
+      "vpet.exe",
+      "unins000.exe",
+      "unins001.exe",
+      "gamelaunchhelper.exe",
+      "unitycrashhandler32.exe",
+      "unitycrashhandler64.exe",
+      "unicrashreporter.exe",
+      "crashreportclient.exe",
+      "crashreporter.exe"
+    ],
+    "exclude_substrings": [
+      "crash",
+      "redist",
+      "unins",
+      "setup",
+      "installer",
+      "updater",
+      "helper",
+      "launcher",
+      "overlay",
+      "webhelper",
+      "benchmark",
+      "reporter",
+      "config",
+      "settings"
+    ]
+  },
+  "backend_mode": "ollama",
+  "detection": {
+    "preset": "balanced",
+    "use_fullscreen": true,
+    "fullscreen_requires_gpu": true,
+    "fullscreen_confirm_samples": 3,
+    "use_gpu_only": true,
+    "gpu_only_util_threshold_pct": 65.0,
+    "gpu_only_confirm_samples": 5,
+    "gpu_util_threshold_pct": 45.0,
+    "self_cooldown_seconds": 15.0,
+    "min_fullscreen_coverage_pct": 98.0
+  }
+}

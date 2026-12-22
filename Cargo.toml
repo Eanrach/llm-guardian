@@ -1,0 +1,71 @@
+[package]
+name = "llm-guardian"
+version = "1.2.0"
+edition = "2021"
+description = "LLM Guardian - Rust rewrite with dark tray UI, game-aware local LLM lifecycle proxy"
+
+[lib]
+name = "llm_guardian"
+path = "src/lib.rs"
+
+[[bin]]
+name = "llmguardian-daemon"
+path = "src/bin/daemon.rs"
+
+[[bin]]
+name = "LLMGuardian"
+path = "src/bin/tray.rs"
+
+[[bin]]
+name = "llmguardian-setup"
+path = "src/bin/setup.rs"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.36"
+tray-icon = "0.26"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "stream", "charset", "http2"] }
+rfd = "0.17"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "io-util", "signal"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+zip = { version = "8", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_System_LibraryLoader",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_FileSystem",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
