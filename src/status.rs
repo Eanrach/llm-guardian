@@ -132,6 +132,8 @@ pub struct QueueView {
     pub busy: bool,
     pub inflight_request_id: Option<String>,
     pub max_wait_seconds: u64,
+    pub max_age_seconds: u64,
+    pub discarded: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

@@ -60,6 +60,7 @@ pub struct Stats {
     pub manual_unloads: AtomicU64,
     pub upstream_starts: AtomicU64,
     pub queue_rejected: AtomicU64,
+    pub queue_discarded: AtomicU64,
 }
 
 impl Stats {
@@ -78,6 +79,7 @@ impl Stats {
             "manual_unloads": g(&self.manual_unloads),
             "upstream_starts": g(&self.upstream_starts),
             "queue_rejected": g(&self.queue_rejected),
+            "queue_discarded": g(&self.queue_discarded),
         })
     }
 }
@@ -136,6 +138,61 @@ struct Ticket {
     done_rx: oneshot::Receiver<bool>,
     cancelled: Arc<AtomicBool>,
     stats_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+const QUEUE_EXPIRED_ERR: &str = "queue_expired";
+const QUEUE_CANCELLED_ERR: &str = "queue_cancelled";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueDiscard {
+    ClientClosed,
+    TooOld,
+}
+
+impl QueueDiscard {
+    fn as_str(self) -> &'static str {
+        match self {
+            QueueDiscard::ClientClosed => "client_closed",
+            QueueDiscard::TooOld => "too_old",
+        }
+    }
+}
+
+/// Decide whether a queued ticket must be dropped before doing any work.
+/// A disconnected/cancelled source request wins over the age check.
+fn queue_discard_reason(cancelled: bool, age_secs: f64, max_age_secs: u64) -> Option<QueueDiscard> {
+    if cancelled {
+        return Some(QueueDiscard::ClientClosed);
+    }
+    if max_age_secs > 0 && age_secs > max_age_secs as f64 {
+        return Some(QueueDiscard::TooOld);
+    }
+    None
+}
+
+/// Marks the queued request as cancelled if the HTTP handler future is
+/// dropped while waiting for the model (client closed the connection).
+struct ClientCancelGuard {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl ClientCancelGuard {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ClientCancelGuard {
+    fn drop(&mut self) {
+        if self.armed && !self.flag.swap(true, Ordering::SeqCst) {
+            logger::info("client request closed while waiting in queue; marked cancelled");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -464,14 +521,30 @@ impl Dispatcher {
     }
 
     async fn handle_ticket(&mut self, ticket: Ticket) {
+        let queue_wait = ticket.enqueued_at.elapsed().as_secs_f64();
+        let max_age = {
+            let a = self.cfg.queue.max_age_seconds;
+            if a > 0 { a } else { self.cfg.queue.max_wait_seconds }
+        };
+        if let Some(reason) = queue_discard_reason(
+            ticket.cancelled.load(Ordering::SeqCst), queue_wait, max_age,
+        ) {
+            // Drop before loading any model or touching GPU/upstream state.
+            self.shared.pending.fetch_sub(1, Ordering::SeqCst);
+            self.shared.stats.queue_discarded.fetch_add(1, Ordering::SeqCst);
+            logger::info(format!(
+                "DISCARD queued request id={} reason={} age_s={:.2} max_age_s={}",
+                ticket.id, reason.as_str(), queue_wait, max_age
+            ));
+            let _ = ticket.ready_tx.send(Err(match reason {
+                QueueDiscard::TooOld => QUEUE_EXPIRED_ERR.to_string(),
+                QueueDiscard::ClientClosed => QUEUE_CANCELLED_ERR.to_string(),
+            }));
+            return;
+        }
         self.shared.pending.fetch_sub(1, Ordering::SeqCst);
         self.shared.busy.store(true, Ordering::SeqCst);
         *self.shared.inflight_id.lock().unwrap_or_else(|e| e.into_inner()) = Some(ticket.id.clone());
-        if ticket.cancelled.load(Ordering::SeqCst) {
-            self.finish_busy();
-            return;
-        }
-        let queue_wait = ticket.enqueued_at.elapsed().as_secs_f64();
         match self.prepare(&ticket).await {
             Ok(mut sel) => {
                 sel.queue_wait_seconds = (queue_wait * 100.0).round() / 100.0;
@@ -1092,6 +1165,11 @@ pub async fn build_status(shared: &Arc<Shared>) -> StatusSnapshot {
             busy: shared.busy.load(Ordering::SeqCst),
             inflight_request_id: inflight,
             max_wait_seconds: cfg.queue.max_wait_seconds,
+            max_age_seconds: {
+                let a = cfg.queue.max_age_seconds;
+                if a > 0 { a } else { cfg.queue.max_wait_seconds }
+            },
+            discarded: shared.stats.queue_discarded.load(Ordering::SeqCst),
         },
         last_selection,
         last_result,
@@ -1203,7 +1281,7 @@ pub async fn run_daemon(home: PathBuf) -> Result<()> {
         APP_VERSION, std::process::id(), cfg.listen_host, cfg.listen_port, cfg.backend_mode(), cfg.upstream_url()));
 
     let dispatcher = Dispatcher { cfg: cfg.clone(), shared: shared.clone(), client: http, managed_child: None };
-    let dispatcher_handle = tokio::spawn(dispatcher.run(ticket_rx, control_rx));
+    let mut dispatcher_handle = tokio::spawn(dispatcher.run(ticket_rx, control_rx));
     let watcher_shared = shared.clone();
     std::thread::Builder::new().name("game-watcher".into()).spawn(move || run_game_watcher(watcher_shared)).ok();
 
@@ -1239,12 +1317,52 @@ pub async fn run_daemon(home: PathBuf) -> Result<()> {
     drop(ticket_tx);
     shared.watch_stop.store(true, Ordering::SeqCst);
     let (ack_tx, ack_rx) = oneshot::channel();
+    // Explicit restart/shutdown must not wait for a long in-flight inference.
+    // Give the dispatcher 6 seconds to finish gracefully (unload + stop its
+    // managed upstream), then abort and terminate the managed child ourselves
+    // so it cannot become an orphan. Keep the listener bound until just before
+    // returning: a replacing daemon must only start after this process exits.
+    let mut graceful = false;
     if shared.control_tx.send(Control::Shutdown(ack_tx)).is_ok() {
-        let _ = tokio::time::timeout(Duration::from_secs(20), ack_rx).await;
+        if tokio::time::timeout(Duration::from_secs(6), ack_rx).await.is_ok() {
+            graceful = true;
+        }
     }
-    let _ = tokio::time::timeout(Duration::from_secs(5), dispatcher_handle).await;
+    if graceful {
+        if tokio::time::timeout(Duration::from_secs(2), &mut dispatcher_handle).await.is_err() {
+            logger::warn("shutdown: dispatcher still running after ack; aborting");
+            dispatcher_handle.abort();
+            let pid = shared.managed_pid.swap(0, Ordering::SeqCst);
+            if pid != 0 {
+                logger::info(format!("shutdown: terminating managed upstream pid={pid}"));
+                terminate_pid_tree(pid);
+            }
+        }
+    } else {
+        logger::warn("shutdown: in-flight work did not finish in time; forcing exit");
+        dispatcher_handle.abort();
+        let pid = shared.managed_pid.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            logger::info(format!("shutdown: terminating managed upstream pid={pid}"));
+            terminate_pid_tree(pid);
+        }
+    }
     logger::info("daemon stopped");
     Ok(())
+}
+
+/// Terminate a managed upstream process and its children (Ollama spawns a
+/// llama-server runner child). Used only when graceful shutdown timed out.
+fn terminate_pid_tree(pid: u32) {
+    let mut cmd = Command::new("taskkill.exe");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.status();
 }
 
 async fn handle_request(req: hyper::Request<Incoming>, shared: Arc<Shared>, ticket_tx: mpsc::UnboundedSender<Ticket>) -> Response<RespBody> {
@@ -1449,6 +1567,10 @@ async fn handle_inference(path: String, shared: Arc<Shared>, ticket_tx: mpsc::Un
     let (ready_tx, mut ready_rx) = oneshot::channel::<Result<SelectionInfo, String>>();
     let (done_tx, done_rx) = oneshot::channel::<bool>();
     let cancelled = Arc::new(AtomicBool::new(false));
+    // If this handler future is dropped while awaiting the dispatcher (source
+    // connection closed), mark the already-queued ticket as cancelled so it is
+    // discarded instead of loading/running a model for a dead client.
+    let mut cancel_guard = ClientCancelGuard::new(cancelled.clone());
     let id = format!("r{}", shared.next_ticket.fetch_add(1, Ordering::SeqCst) + 1);
     let ticket = Ticket {
         id: id.clone(), endpoint: path.clone(), native, requested_model: requested_model.clone(),
@@ -1473,9 +1595,16 @@ async fn handle_inference(path: String, shared: Arc<Shared>, ticket_tx: mpsc::Un
     } else {
         (&mut ready_rx).await.map_err(|_| "channel closed")
     };
+    cancel_guard.disarm();
     let selection = match ready_res {
         Ok(Ok(sel)) => sel,
         Ok(Err(e)) => {
+            if e == QUEUE_EXPIRED_ERR {
+                return error_json(StatusCode::GATEWAY_TIMEOUT, "排队时间过久，请求已丢弃", "queue_expired", Some("queue_expired"), true);
+            }
+            if e == QUEUE_CANCELLED_ERR {
+                return error_json(StatusCode::REQUEST_TIMEOUT, "请求已取消或客户端已断开", "queue_cancelled", Some("queue_cancelled"), true);
+            }
             return error_json(StatusCode::SERVICE_UNAVAILABLE, &format!("无法启动本地模型: {e}"), "model_unavailable", Some("model_unavailable"), true);
         }
         Err(why) => {
@@ -1594,4 +1723,27 @@ impl TapHeaders for Response<RespBody> {
 pub(crate) fn shared_cfg(shared: &Arc<Shared>) -> Arc<Config> { shared.cfg.clone() }
 pub(crate) fn log_guardian_event(kind: &str, fields: Value) {
     logger::info(format!("EVENT {} {}", kind, fields));
+}
+
+#[cfg(test)]
+mod queue_discard_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_source_is_discarded_even_when_fresh() {
+        assert_eq!(queue_discard_reason(true, 0.1, 600), Some(QueueDiscard::ClientClosed));
+        assert_eq!(queue_discard_reason(true, 10_000.0, 600), Some(QueueDiscard::ClientClosed));
+    }
+
+    #[test]
+    fn stale_ticket_is_discarded() {
+        assert_eq!(queue_discard_reason(false, 600.01, 600), Some(QueueDiscard::TooOld));
+        assert_eq!(queue_discard_reason(false, 599.99, 600), None);
+    }
+
+    #[test]
+    fn zero_max_age_disables_age_based_discard() {
+        assert_eq!(queue_discard_reason(false, 99_999.0, 0), None);
+        assert_eq!(queue_discard_reason(true, 1.0, 0), Some(QueueDiscard::ClientClosed));
+    }
 }

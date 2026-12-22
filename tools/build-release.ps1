@@ -7,7 +7,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $winps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-$version = '1.2.0'
+$version = '1.3.0'
 
 function Invoke-Build([string[]]$BuildArgs) {
     & $winps -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'build.ps1') @BuildArgs

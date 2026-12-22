@@ -51,7 +51,8 @@
   },
   "queue": {
     "max_pending": 64,
-    "max_wait_seconds": 1800
+    "max_wait_seconds": 1800,
+    "max_age_seconds": 600
   },
   "request": {
     "load_timeout_seconds": 420,

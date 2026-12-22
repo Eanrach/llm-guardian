@@ -1,6 +1,6 @@
 [package]
 name = "llm-guardian"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "LLM Guardian - Rust rewrite with dark tray UI, game-aware local LLM lifecycle proxy"
 

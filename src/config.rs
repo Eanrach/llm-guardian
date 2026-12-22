@@ -151,11 +151,14 @@ impl Default for TtlConfig {
 pub struct QueueConfig {
     pub max_pending: usize,
     pub max_wait_seconds: u64,
+    /// Queued requests older than this are dropped before any model loading.
+    /// 0 means "fall back to max_wait_seconds".
+    pub max_age_seconds: u64,
 }
 
 impl Default for QueueConfig {
     fn default() -> Self {
-        Self { max_pending: 64, max_wait_seconds: 1800 }
+        Self { max_pending: 64, max_wait_seconds: 1800, max_age_seconds: 600 }
     }
 }
 
@@ -485,11 +488,17 @@ pub struct UiState {
     pub theme: String,
     pub last_scan_epoch: u64,
     pub start_with_windows: bool,
+    /// Per-plan custom model assignment: plan id -> [quality, balanced, cpu].
+    /// Empty/missing means use the plan's built-in defaults.
+    pub plan_models: BTreeMap<String, Vec<String>>,
+    /// Plan explicitly selected/applied by the user; restored on the next UI
+    /// start even if another plan happens to share the same models.
+    pub selected_plan: Option<String>,
 }
 
 impl Default for UiState {
     fn default() -> Self {
-        Self { onboarding_completed: false, theme: "dark".into(), last_scan_epoch: 0, start_with_windows: true }
+        Self { onboarding_completed: false, theme: "dark".into(), last_scan_epoch: 0, start_with_windows: true, plan_models: BTreeMap::new(), selected_plan: None }
     }
 }
 

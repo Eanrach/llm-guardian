@@ -1,4 +1,4 @@
-# LLM Guardian（Rust 版）v1.2.0
+# LLM Guardian（Rust 版）v1.3.0
 
 本地大模型守护代理 + 暗色托盘控制台 + 游戏感知自动选模。用 **Rust** 重写，替代此前的本地 Python 版本。
 
@@ -16,7 +16,7 @@
 - 设备感知模型推荐：探测 GPU 型号/显存、系统内存、CPU、模型盘空间，从阿里 Qwen3.5/Qwen4、OpenAI gpt-oss、Google Gemma 3、DeepSeek-R1、Meta Llama 3.2、Mistral Small 3.2 共 17 个模型中推荐三档方案，可切换设备适配方案并额外勾选下载模型
 - 任务栏/托盘品牌图标：`resources/llmguardian.ico` 嵌入 exe，运行时用 WM_SETICON 设置大小图标（不再是 Windows 默认程序图标）
 - 登录自启动：默认启动守护 + 托盘（`--tray`），除安装后第一次启动进入向导弹窗外其余静默驻留托盘
-- 安装包：`dist\LLMGuardian-Setup-1.2.0.exe`（Rust 编写，暗色安装界面，支持静默安装）
+- 安装包：`dist\LLMGuardian-Setup-1.3.0.exe`（Rust 编写，暗色安装界面，支持静默安装）
 
 ## 截图
 
@@ -36,7 +36,7 @@
 
 ## 安装 / 使用
 
-1. 从 [GitHub Releases](https://github.com/Eanrach/llm-guardian/releases/latest) 下载并运行 `LLMGuardian-Setup-1.2.0.exe`（或运行本地构建出的 `dist\LLMGuardian-Setup-1.2.0.exe`）。
+1. 从 [GitHub Releases](https://github.com/Eanrach/llm-guardian/releases/latest) 下载并运行 `LLMGuardian-Setup-1.3.0.exe`（或运行本地构建出的 `dist\LLMGuardian-Setup-1.3.0.exe`）。
    - 安装包未做商业签名；若 Windows SmartScreen 提示，选择“更多信息 → 仍要运行”即可。
 2. 选择安装目录（默认 `%LOCALAPPDATA%\Programs\LLMGuardian`），点击“安装 / 升级”。
 3. 安装程序会：
@@ -51,7 +51,7 @@
 静默安装（企业部署/自动化）：
 
 ```powershell
-.\LLMGuardian-Setup-1.2.0.exe --silent --target "$env:LOCALAPPDATA\Programs\LLMGuardian" [--no-launch]
+.\LLMGuardian-Setup-1.3.0.exe --silent --target "$env:LOCALAPPDATA\Programs\LLMGuardian" [--no-launch]
 # 安装日志：<target>\install.log；退出码 0 成功，1 失败
 ```
 
@@ -113,7 +113,7 @@
 - 顺序：显式档位 → 其降级链；自动：质量 → 均衡 → CPU；已加载模型若仍有空间优先复用。
 - 模型：`qwen3.5:9b`（质量）、`qwen3.5:4b`（均衡）、`qwen3.5:4b-cpu`（CPU 专用派生，`num_gpu 0`，4B 权重）。
 - TTL：普通 1800 秒；游戏 180 秒；回收轮询 2 秒。游戏进入时立即卸载 GPU 模型；退出游戏后恢复自动策略。
-- 队列：最多 64 个等待，最长等待 1800 秒；超时返回 504；过载返回 503。
+- 队列：最多 64 个等待，最长等待 1800 秒；超时返回 504；过载返回 503。排队请求在开始加载模型前会先检查：**客户端已断开/已取消**（HTTP handler 被丢弃时置 cancelled）或**排队超过** `queue.max_age_seconds`（默认 600 秒；0 表示沿用 `max_wait_seconds`）时直接丢弃（日志 `DISCARD queued request ... reason=client_closed|too_old`），不会加载或执行模型。`/status` 的 `queue.max_age_seconds` / `queue.discarded` 与 `stats.queue_discarded` 可观察。
 
 ## 模型推荐与设备评估
 
@@ -152,7 +152,14 @@
 - **5–6GB 显存**：极轻量 Qwen3.5 2B+0.8B+0.8B-CPU。
 - **无 ≥5GB NVIDIA 显存（纯 CPU）**：≥16GB 内存 → 4B-CPU + 2B-CPU + 0.8B-CPU；8–15GB 内存 → 2B-CPU + 0.8B-CPU，另可选 Llama 3.2 3B-CPU 通用方案；更少内存 → 0.8B-CPU。所有档位 `gpu=false`，策略对无 GPU 遥测环境优先选用最好的 CPU 档（游戏中仍强制最小 CPU 档）。
 
-“应用所选方案并重启守护”会把三档模型与显存阈值写入配置；只点“部署”则只下载模型、不改配置。所有 `*-cpu` 别名（`qwen3.5:4b-cpu`、`qwen3.5:2b-cpu`、`qwen3.5:0.8b-cpu`、`llama3.2:3b-cpu` 等）在部署时从对应基础模型自动派生（`FROM <base>` + `PARAMETER num_gpu 0` + `num_ctx 8192`），不额外下载权重。首次运行向导会用当前设备首选方案初始化三档配置；已有安装保留当前配置，直到在“安装与修复”页显式应用方案。
+**每个方案都可以自定义模型组合（2–3 个模型）**：方案下拉的名称只表示场景/倾向（如“均衡推荐”“推理增强”“轻量快速”），**不再写死模型**；方案下方是醒目的 **“实际使用的模型（唯一生效来源）”** 三个下拉：质量档 / 均衡档 / 游戏·CPU 回退档。质量与均衡可共用同一模型（= 2 个不同模型：共用的 GPU 模型 + CPU 回退），也可分别选择不同模型（= 3 个不同模型）。更改后按所选模型自动重算显存阈值（Qwen4 调优版固定 32K ctx；其他模型 8K；CPU 档 8K），按方案 ID 持久化到 `ui_state.json.plan_models`，并把上次选中的方案 ID 写入 `ui_state.selected_plan`（下次启动优先恢复该方案及其模型，即使另一方案模型相同也不会串）；**在“安装与修复”页，任何方案/模型改动都会立即写入 `config.json` 并保存 UI 状态**，所以点左侧“启动/重启守护”也会使用刚选的模型，不必再担心忘记点“应用”。点“应用所选方案并重启守护”会再次保存当前组合并重启。首次启动向导仍立即应用。方案说明文字不再显示写死模型的旧详情，仅保留硬件评估、实际模型组合、阈值与超显存提示；模型目录用于**下载/额外勾选**，与方案模型选择分开（“已选入方案”仅提示该模型被当前组合用到，不会改动实际选择）。至少需要 2 个不同模型（质量/均衡 + 游戏 CPU）。
+
+“应用所选方案并重启守护”会把三档模型与显存阈值写入配置；只点“部署”则只下载模型、不改配置。至少需要 2 个不同模型（质量/均衡 + 游戏 CPU），否则不会应用。所有 `*-cpu` 别名（`qwen3.5:4b-cpu`、`qwen3.5:2b-cpu`、`qwen3.5:0.8b-cpu`、`llama3.2:3b-cpu` 等）在部署时从对应基础模型自动派生（`FROM <base>` + `PARAMETER num_gpu 0` + `num_ctx 8192`），不额外下载权重。首次运行向导会用当前设备首选方案初始化三档配置；已有安装保留当前配置，直到在“安装与修复”页显式应用方案。
+
+
+### 本地导入模型（可选）
+
+如果你通过 Ollama 导入了本地调优模型（例如 `qwen4-35b-a3b-tuned:iq2s`，32K 上下文、非思考；可从本地分片 GGUF 用 `ollama create <name> -f Modelfile` 导入），它会作为可选模型出现在任意方案的 **质量档 / 均衡档** 下拉中（不再有单独的“本地调优”方案，也不从公共库下载）。选择该模型时阈值按 8.5 GiB、上下文 32768 处理。运行前请确保本机 Ollama 版本支持该模型架构（Qwen4 需要 0.40.25+）。显存与速度取决于量化、驱动与是否使用 SSD 缓存；16GB 显存下建议关闭其他占显存应用。
 
 以 16GB 显存级设备为例（示例：32–64GB 内存、8C/16T CPU、模型盘约 100GB+ 可用）：默认推荐 **均衡推荐：Qwen3.5 9B + 4B + 4B-CPU**；额外可选 **DeepSeek-R1 14B** 与 **Gemma 3 12B** 方案；Qwen4 / 27B / 35B-A3B / gpt-oss 20B / Gemma 27B / Mistral 24B 标记“当前设备不推荐”。若你需要 Qwen4，需在 48GB+ 显存的机器上使用，或手动下载（本项目的 GPU 策略要求全量显存放置，不支持部分 CPU 卸载）。
 
@@ -200,7 +207,7 @@
 
 构建产物：
 
-- `dist\LLMGuardian-Setup-1.2.0.exe`：单文件安装程序（内嵌 exe+配置+README）
+- `dist\LLMGuardian-Setup-1.3.0.exe`：单文件安装程序（内嵌 exe+配置+README）
 - `target\release\LLMGuardian.exe`、`target\release\llmguardian-daemon.exe`：可执行文件
 - `payload.zip`：安装载荷；`config.production.json` / `ui_state.production.json`：示例生产配置与默认界面状态（仓库内已做路径脱敏）
 
@@ -208,7 +215,7 @@
 
 ## 已验证行为（测试环境，2026-12-22）
 
-- Rust 单元测试：31 passed / 0 failed（新增 models 的设备方案/CPU 方案测试、policy CPU-only 选择、deploy 的 CPU 别名解析测试）。
+- Rust 单元测试：38 passed / 0 failed（新增 models 的设备方案/CPU 方案测试、policy CPU-only 选择、deploy 的 CPU 别名解析测试）。
 - 独立端口 11535/11536 上连接真实 Ollama 与已有模型：
   - 自动选模 → `qwen3.5:9b`，冷启动约 49 秒（含首轮推理），返回中文译文，无思考过程；
   - 4 个并发请求排队、只加载一次、全部成功；SSE 流式 30 个事件并以 `[DONE]` 结束；
@@ -227,7 +234,12 @@
   - 注意：若从带 Windows **Low 完整性标签**的沙箱/工作区目录直接运行 exe，进程会被降为 Low，导致 Shell 通知与计划任务写入被拒。正式安装请使用 `%LOCALAPPDATA%\Programs\LLMGuardian`（安装包默认）；工作区里的 `target\release` / `devhome` 只用于开发调试。
 - **任务栏图标修复（2026-12-22 追加）**：`build.rs` 调用 `rc.exe` 将 `resources/llmguardian.ico`（16/20/24/32/40/48/64/128/256 多尺寸盾牌）嵌入 exe；release 图标资源 `llmguardian_icon.res` 参与链接；UI 启动后用 `WM_SETICON(ICON_BIG/ICON_SMALL)` 设置窗口图标。验证：`Icon.ExtractAssociatedIcon` 得到 32×32 LLM Guardian 盾牌；任务栏按钮截图显示盾牌图标（非 Windows 默认图标）；托盘图标同步使用新盾牌（浅色盾+深色对勾，16–32px 可辨识）。
 - **托盘重复图标修复（最终）**：Medium 完整性下 tray-icon 自注册已经成功；此前兜底逻辑又执行了一次 `NIM_ADD`，导致溢出区出现两个相同图标。改为先用 `Shell_NotifyIconGetRect` 检查同一 hwnd 的 1–8 号 uID，存在就复用（不再修改/新增），只有完全不存在时才 `NIM_ADD`。验证：UIA 溢出区 LLM Guardian 图标数 = 1；退出 UI 后 = 0；重复期间没有第二个测试进程（仅 1 个 LLMGuardian.exe + 1 个 tray_icon_app 窗口）。同时清理了 13 条测试留下的 NotifyIconSettings 项，仅保留生产 exe 的条目。
-- **设备感知推荐模型（2026-12-22 追加）**：目录扩展为 6 厂商 17 模型（Qwen3.5/Qwen4、gpt-oss、Gemma 3、DeepSeek-R1、Llama 3.2、Mistral Small 3.2）；在 16GB 显存级测试设备上，日志正确探测 GPU 型号/显存、内存、CPU 与模型盘空间，并推荐 `均衡推荐：Qwen3.5 9B + 4B + 4B-CPU`；安装与修复页已实际渲染设备评估、方案下拉、多厂商模型目录和适配标记；同档位可切换 DeepSeek-R1 14B / Gemma 3 12B 方案；31 passed。（真实硬件信息不写入本仓库。）
+- **设备感知推荐模型（2026-12-22 追加）**：目录扩展为 6 厂商 17 模型（Qwen3.5/Qwen4、gpt-oss、Gemma 3、DeepSeek-R1、Llama 3.2、Mistral Small 3.2）；在 16GB 显存级测试设备上，日志正确探测 GPU 型号/显存、内存、CPU 与模型盘空间，并推荐 `均衡推荐：Qwen3.5 9B + 4B + 4B-CPU`；安装与修复页已实际渲染设备评估、方案下拉、多厂商模型目录和适配标记；同档位可切换 DeepSeek-R1 14B / Gemma 3 12B 方案；38 passed。（真实硬件信息不写入本仓库。）
+- **方案/模型选择语义与自动保存（2026-12-22 追加）**：修复“切方案 + 重启仍加载旧模型”：此前安装页的方案切换只改 UI 草稿、不写 config，侧栏“启动/重启守护”会沿用旧配置。现在方案名只显示场景（不再写死模型），三个“实际使用的模型”下拉是唯一生效来源；安装页任何方案/模型改动立即 apply 到 `cfg` 并保存 `config.json` + `ui_state.json.plan_models`（模型选择按方案 ID 记住；选中方案 ID 记入 `ui_state.selected_plan`，下次启动优先恢复），任意重启入口都会加载新模型；同时移除了与下拉冲突的旧方案详情/模型文案，并用绿色标题、青色“将应用：…”摘要、目录说明/“已选入方案”徽标区分“方案模型”与“下载模型”。
+- **方案/模型选择与重启持久化验证（2026-12-22 追加）**：真实界面点击“均衡推荐”→ `config.json` 立即变为 `qwen3.5:9b / 4b / 4b-cpu`（阈值 8.5/5.5）；点击侧栏“启动/重启守护”→ auto 请求实际加载 `qwen3.5:9b`。再切到“轻量快速”→ config 立即变为 `qwen3.5:4b / 2b / 2b-cpu`；随后完整退出并重新启动 LLM Guardian，界面仍恢复“轻量快速”及上次的模型组合（`ui_state.selected_plan` + `plan_models` 持久化），auto 请求实际加载 `qwen3.5:4b`；最后切回“均衡推荐”并确认恢复 Qwen3.5 9B/4B/4B-CPU、auto 加载 `qwen3.5:9b`。UI 方案标题只显示场景名；绿色“实际使用的模型（唯一生效来源）”三个下拉 + 青色“将应用：…”摘要是唯一生效来源；下载目录明确标注“勾选只影响部署/下载，不是方案模型”。
+- **重启流程修复（2026-12-22 追加）**：之前 UI 发完 shutdown 只等 15 秒健康检查，旧 daemon 在长请求中要 20+5 秒才退出并一直占着 11435；新 daemon 被提前拉起后 `bind 11435 failed` 退出，UI 又等 90 秒才报错（实际一直转圈）。修复：daemon 关停最多等 6s dispatcher + 2s 收尾，超时则 abort 并 `taskkill /T /F` 清理 managed upstream（不会留孤儿）；监听端口保持到进程返回前才释放；UI 等待旧守护**完全退出并释放端口**（最多 40s，超时按旧 pid 强制结束）后再启动新 daemon，新 daemon 提前退出/绑定失败时最多重试 4 次并显示明确失败信息。实测：长推理中 shutdown → 7.2s 释放 11435、daemon 退出、11436 关闭、无 llama-server 残留；随后新 daemon 启动 health OK。
+- **队列丢弃机制（2026-12-22 追加）**：`QueueConfig.max_age_seconds`（默认 600，0=沿用 max_wait_seconds）；`handle_ticket` 出队前检查客户端 cancelled（HTTP handler 被 Drop 时由 ClientCancelGuard 置位）或排队 age 超限，满足即 `DISCARD`、不加载模型/不访问上游；过期请求收到 504 `queue_expired`，取消请求不执行；`/status.queue.max_age_seconds|discarded` 与 `stats.queue_discarded` 可观察。集成测试（独立端口 + 慢 mock 后端）验证：过期请求被丢弃（后端仅收到第一个请求）；客户端断开被标记 `client_closed` 并丢弃（后端同样未收到）。
+- **自定义本地 Ollama 模型（2026-12-22 追加）**：本地导入的 32K 上下文模型可在任意方案的 GPU 下拉中选用（2 个模型：质量/均衡共用 + CPU 回退，或 3 个不同模型）；Guardian 私有 Ollama 上游自动启停，卸载后下次 auto 自动重载，游戏模式自动卸载并切 CPU，退出宽限后自动切回。自定义 Qwen4 调优模型在测试环境实测（Ollama 0.40.25）512 token 稳态约 97 tok/s、经 Guardian 加载约 4.6s；不写入个人路径或硬件信息。
 - 登录自启动：在测试环境验证，计划任务 `LLM Guardian` / `LLM Guardian Tray` 指向 `%LOCALAPPDATA%\Programs\LLMGuardian` 的 release exe，参数为 `--home "%LOCALAPPDATA%\Programs\LLMGuardian"` / `--tray --home ...`，已注册成功；`state\autostart.json` 标记存在，开始菜单快捷方式已创建。迁移到 Medium 安装目录后，UI/安装器内自启动注册与 Shell 托盘通知不再受 Low 完整性限制。
 
 ## 已知限制

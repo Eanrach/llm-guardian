@@ -523,43 +523,115 @@ fn spawn_autostart_job(tx: Sender<WorkerMsg>, home: PathBuf) {
 fn spawn_restart_daemon(tx: Sender<WorkerMsg>, home: PathBuf, exe_dir: PathBuf, cfg: Config) {
     std::thread::spawn(move || {
         let log = |m: String| { let _ = tx.send(WorkerMsg::Log(m)); };
-        let health = |base: &str| -> bool {
-            http_client_short().get(format!("{base}/health")).send().map(|r| r.status().is_success()).unwrap_or(false)
+        let health_pid = |base: &str| -> Option<u32> {
+            http_client_short().get(format!("{base}/health")).send().ok()
+                .filter(|r| r.status().is_success())
+                .and_then(|r| r.json::<serde_json::Value>().ok())
+                .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+                .map(|p| p as u32)
         };
         let base = api_base(&cfg);
-        if health(&base) {
-            log("正在停止旧守护服务…".into());
-            let _ = post_admin(&cfg, "/admin/shutdown", serde_json::json!({}));
-            for _ in 0..60 {
-                std::thread::sleep(Duration::from_millis(250));
-                if !health(&base) { break; }
+        let host = if cfg.listen_host.is_empty() || cfg.listen_host == "0.0.0.0" {
+            "127.0.0.1".to_string()
+        } else {
+            cfg.listen_host.clone()
+        };
+        let sock = format!("{host}:{}", cfg.listen_port).parse::<SocketAddr>().ok();
+        let port_open = || sock.map(|a| TcpStream::connect_timeout(&a, Duration::from_millis(250)).is_ok()).unwrap_or(false);
+        let old_pid = health_pid(&base);
+        if old_pid.is_some() || port_open() {
+            if let Some(pid) = old_pid {
+                log(format!("正在停止旧守护服务（pid={pid}）…"));
+                let _ = post_admin(&cfg, "/admin/shutdown", serde_json::json!({}));
+            } else {
+                log("监听端口仍被占用但健康检查未通过；等待旧进程释放端口…".into());
             }
+            // The old daemon keeps its listener bound until shutdown really
+            // completes (it may be finishing an in-flight inference). Starting
+            // a new daemon before that causes bind 11435 failed (the previous
+            // bug: UI only waited 15s and never retried). Wait for the port to
+            // be released, with a forced kill as a last resort.
+            let mut released = false;
+            for i in 0..160 {
+                std::thread::sleep(Duration::from_millis(250));
+                if health_pid(&base).is_none() && !port_open() { released = true; break; }
+                if i > 0 && i % 16 == 0 {
+                    log(format!("仍在等待旧守护完全退出并释放端口…（{}s）", (i + 1) / 4));
+                }
+            }
+            if !released {
+                if let Some(pid) = old_pid {
+                    log(format!("旧守护 {pid} 超过 40 秒未退出，正在强制结束…"));
+                    kill_pid_tree(pid);
+                    for _ in 0..20 {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if !port_open() { released = true; break; }
+                    }
+                }
+                if !released {
+                    let _ = tx.send(WorkerMsg::JobDone { kind: "restart", ok: false, message: "旧守护进程未释放监听端口；请稍后重试或查看 logs/guardian.log".into() });
+                    return;
+                }
+            }
+            log("旧守护已退出，端口已释放。".into());
         }
         let daemon = exe_dir.join("llmguardian-daemon.exe");
         if !daemon.is_file() {
             let _ = tx.send(WorkerMsg::JobDone { kind: "restart", ok: false, message: format!("找不到守护程序：{}", daemon.display()) });
             return;
         }
-        let mut cmd = Command::new(&daemon);
-        cmd.arg("--home").arg(&home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        match cmd.spawn() {
-            Ok(child) => log(format!("已启动守护进程 pid={}，等待就绪…", child.id())),
-            Err(e) => {
-                let _ = tx.send(WorkerMsg::JobDone { kind: "restart", ok: false, message: format!("启动守护进程失败：{e}") });
-                return;
+        let mut last_err = String::new();
+        for attempt in 1..=4 {
+            let mut cmd = Command::new(&daemon);
+            cmd.arg("--home").arg(&home).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    log(format!("已启动守护进程 pid={}，等待就绪…（第 {attempt}/4 次）", child.id()));
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    let mut exited: Option<String> = None;
+                    while Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if health_pid(&base).is_some() {
+                            let _ = tx.send(WorkerMsg::JobDone { kind: "restart", ok: true, message: "守护服务已就绪".into() });
+                            return;
+                        }
+                        if let Ok(Some(status)) = child.try_wait() {
+                            exited = Some(status.to_string());
+                            break;
+                        }
+                    }
+                    if let Some(st) = exited {
+                        last_err = format!("新守护进程提前退出（{st}）；请查看 logs/guardian.log（例如端口冲突）");
+                        log(last_err.clone());
+                    } else {
+                        let _ = tx.send(WorkerMsg::JobDone { kind: "restart", ok: false, message: "等待新守护服务就绪超时（60 秒），请查看 logs/guardian.log".into() });
+                        return;
+                    }
+                }
+                Err(e) => {
+                    last_err = format!("启动守护进程失败：{e}");
+                    log(last_err.clone());
+                }
+            }
+            // Wait for any half-bound listener before retrying.
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(250));
+                if !port_open() { break; }
             }
         }
-        for _ in 0..360 {
-            std::thread::sleep(Duration::from_millis(250));
-            if health(&base) {
-                let _ = tx.send(WorkerMsg::JobDone { kind: "restart", ok: true, message: "守护服务已就绪".into() });
-                return;
-            }
-        }
-        let _ = tx.send(WorkerMsg::JobDone { kind: "restart", ok: false, message: "等待守护服务就绪超时，请查看 logs/guardian.log".into() });
+        let _ = tx.send(WorkerMsg::JobDone { kind: "restart", ok: false, message: format!("多次尝试后仍无法启动守护进程：{last_err}") });
     });
+}
+
+fn kill_pid_tree(pid: u32) {
+    let mut cmd = Command::new("taskkill.exe");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.status();
 }
 
 fn spawn_status_poller(base: String, poll: Arc<Mutex<PollState>>) {
@@ -659,17 +731,25 @@ impl App {
         // recommended for this GPU/RAM/CPU. Existing installs keep their
         // current tier configuration until the user explicitly applies a plan.
         let hw = models::detect(&cfg, &home);
-        let plans = models::plans_for(&hw);
-        logger::info(format!("device profile: {} | {} | disk={:?}", hw.gpu_summary(), hw.mem_summary(), hw.disk_free_gib));
-        if let Some(p) = plans.first() {
-            logger::info(format!("recommended model plan: {} -> quality={} balanced={} cpu={}", p.label, p.quality, p.balanced, p.cpu));
+        let mut plans = models::plans_for(&hw);
+        // Restore per-plan custom model selections saved in ui_state.json.
+        for p in plans.iter_mut() {
+            if let Some(v) = ui_state.plan_models.get(p.id) {
+                if v.len() == 3 && v.iter().all(|s| !s.trim().is_empty()) {
+                    p.set_models(&v[0], &v[1], &v[2]);
+                }
+            }
         }
+        logger::info(format!("device profile: {} | {} | disk={:?}", hw.gpu_summary(), hw.mem_summary(), hw.disk_free_gib));
         if wizard.is_some() {
             if let Some(p) = plans.first() { p.apply_to_config(&mut cfg); }
         }
         let plan_idx = if wizard.is_some() { 0 } else {
-            plans.iter().position(|p| p.matches_config(&cfg)).unwrap_or(0)
+            models::select_plan_index(&plans, &cfg, ui_state.selected_plan.as_deref())
         };
+        if let Some(p) = plans.get(plan_idx) {
+            logger::info(format!("selected model plan: {} -> quality={} balanced={} cpu={}", p.label, p.quality, p.balanced, p.cpu));
+        }
         let (tx, rx) = mpsc::channel();
         let poll = Arc::new(Mutex::new(PollState::default()));
         spawn_status_poller(api_base(&cfg), poll.clone());
@@ -704,10 +784,35 @@ impl App {
         models::plans_for(&self.hw).into_iter().next().unwrap()
     }
 
-    fn apply_current_plan(&mut self) {
+    fn apply_current_plan(&mut self) -> bool {
         let plan = self.current_plan();
+        if plan.distinct_model_count() < 2 {
+            self.notify("每个方案至少需要选择 2 个不同模型（质量/均衡 + 游戏/CPU）", true);
+            return false;
+        }
         plan.apply_to_config(&mut self.cfg);
         self.extra_models.retain(|id| models::model(id).is_some());
+        self.ui_state.selected_plan = Some(self.current_plan().id.to_string());
+        true
+    }
+
+    fn persist_plan_models(&mut self) {
+        self.ui_state.plan_models = self.plans.iter().map(|p| {
+            (p.id.to_string(), vec![p.quality.clone(), p.balanced.clone(), p.cpu.clone()])
+        }).collect();
+        if let Err(e) = save_ui_state(&self.home, &self.ui_state) {
+            self.notify(format!("保存方案模型选择失败：{e}"), true);
+        }
+    }
+
+    /// Save both config.json and the per-plan model draft. Used on the install
+    /// page so every plan/model change is already in effect for the next
+    /// restart, no matter which restart button the user presses.
+    fn persist_plan_config(&mut self) {
+        self.persist_plan_models();
+        if let Err(e) = save_config(&self.home, &self.cfg) {
+            self.notify(format!("保存配置失败：{e}"), true);
+        }
     }
 
     fn selected_downloads(&self) -> Vec<String> {
@@ -718,9 +823,10 @@ impl App {
     /// Device summary + device-specific plan selector + expanded Qwen3.5
     /// catalog with fit badges and download checkboxes. Used by both the
     /// first-run wizard and the “安装与修复” page.
-    fn draw_model_recommendations(&mut self, ui: &mut Ui, apply_immediately: bool) {
+    fn draw_model_recommendations(&mut self, ui: &mut Ui, apply_immediately: bool, save_on_change: bool) {
         let hw = self.hw.clone();
         let plans = self.plans.clone();
+        let tuned_present = models::tuned_qwen4_present(&self.cfg);
         card(ui, |ui| {
             ui.label(RichText::new("设备评估与推荐模型").strong());
             ui.label(RichText::new(format!("图形：{}", hw.gpu_summary())).color(theme::TEXT));
@@ -729,33 +835,107 @@ impl App {
             ui.add_space(6.0);
             let before = self.plan_idx;
             ui.horizontal(|ui| {
-                ui.label(RichText::new("推荐方案：").strong());
+                ui.label(RichText::new("方案（仅表示场景倾向）：").strong());
                 egui::ComboBox::from_id_salt("model_plan_combo")
-                    .selected_text(plans.get(self.plan_idx).map(|p| p.label.clone()).unwrap_or_default())
-                    .width(500.0)
+                    .selected_text(plans.get(self.plan_idx).map(plan_title).unwrap_or_default())
+                    .width(420.0)
                     .show_ui(ui, |ui| {
                         for (i, p) in plans.iter().enumerate() {
-                            let text = if p.recommended { format!("★ {}", p.label) } else { p.label.clone() };
+                            let title = plan_title(p);
+                            let text = if p.recommended { format!("★ {title}") } else { title };
                             ui.selectable_value(&mut self.plan_idx, i, text);
                         }
                     });
             });
             if self.plan_idx != before && apply_immediately {
-                self.apply_current_plan();
-                let label = self.current_plan().label;
-                self.notify(format!("已按你的设备选择推荐方案：{label}"), false);
+                if self.apply_current_plan() {
+                    if save_on_change { self.persist_plan_config(); }
+                    let title = plan_title(&self.current_plan());
+                    self.notify(if save_on_change {
+                        format!("已切换方案并保存配置：{title}（重启守护后生效）")
+                    } else {
+                        format!("已选择方案：{title}")
+                    }, false);
+                }
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label(RichText::new("实际使用的模型（唯一生效来源）").strong().color(theme::GREEN));
+            ui.add(egui::Label::new(theme::muted("方案名称只表示适用场景，不再写死模型；真正写入配置并决定加载的是下面三个模型。质量与均衡可共用同一模型（2 个模型），或各选不同（3 个模型）。")).wrap());
+            ui.add_space(2.0);
+            let idx = self.plan_idx.min(self.plans.len().saturating_sub(1));
+            let (mut q, mut b, mut c) = {
+                let p = &self.plans[idx];
+                (p.quality.clone(), p.balanced.clone(), p.cpu.clone())
+            };
+            let gpu_opts = models::plan_gpu_model_options(tuned_present, &q);
+            let bal_opts = models::plan_gpu_model_options(tuned_present, &b);
+            let cpu_opts = models::plan_cpu_model_options(&c);
+            let mut models_changed = false;
+            ui.horizontal(|ui| {
+                ui.label("质量档");
+                egui::ComboBox::from_id_salt(("plan_quality_model", idx))
+                    .selected_text(option_label(&gpu_opts, &q))
+                    .width(520.0)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in &gpu_opts {
+                            if ui.selectable_value(&mut q, id.clone(), label.clone()).changed() { models_changed = true; }
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("均衡档");
+                egui::ComboBox::from_id_salt(("plan_balanced_model", idx))
+                    .selected_text(option_label(&bal_opts, &b))
+                    .width(520.0)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in &bal_opts {
+                            if ui.selectable_value(&mut b, id.clone(), label.clone()).changed() { models_changed = true; }
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("游戏/CPU 回退档");
+                egui::ComboBox::from_id_salt(("plan_cpu_model", idx))
+                    .selected_text(option_label(&cpu_opts, &c))
+                    .width(520.0)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in &cpu_opts {
+                            if ui.selectable_value(&mut c, id.clone(), label.clone()).changed() { models_changed = true; }
+                        }
+                    });
+            });
+            if models_changed {
+                if let Some(p) = self.plans.get_mut(idx) {
+                    p.set_models(&q, &b, &c);
+                }
+                self.persist_plan_models();
+                if apply_immediately {
+                    if self.apply_current_plan() {
+                        if save_on_change { self.persist_plan_config(); }
+                        let title = plan_title(&self.current_plan());
+                        self.notify(if save_on_change {
+                            format!("已保存方案模型：{title}（重启守护后生效）")
+                        } else {
+                            format!("已更新方案模型：{title}")
+                        }, false);
+                    }
+                }
             }
             let plan = self.current_plan();
-            ui.label(theme::muted(format!("当前方案档位：质量 {} ｜ 均衡 {} ｜ 游戏/CPU {}", plan.quality, plan.balanced, plan.cpu)));
-            ui.label(theme::muted(format!("显存阈值：质量档 ≥ {:.1} GiB 可用；均衡档 ≥ {:.1} GiB 可用（可用 = 空闲显存 + 将卸载的已加载模型显存）", plan.quality_min_available_gib, plan.balanced_min_available_gib)));
-            if !plan.detail.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&plan.detail).size(12.5).color(theme::MUTED)).wrap());
+            ui.label(RichText::new(format!("将应用：质量 = {} ｜ 均衡 = {} ｜ 游戏/CPU = {}　·　共 {} 个不同模型", plan.quality, plan.balanced, plan.cpu, plan.distinct_model_count())).strong().color(theme::CYAN));
+            ui.label(theme::muted(format!("显存阈值：质量档 ≥ {:.1} GiB 可用；均衡档 ≥ {:.1} GiB 可用（按所选模型自动重算；可用 = 空闲显存 + 将卸载的已加载模型显存）", plan.quality_min_available_gib, plan.balanced_min_available_gib)));
+            if plan.quality == models::TUNED_QWEN4_ID || plan.balanced == models::TUNED_QWEN4_ID {
+                ui.add(egui::Label::new(RichText::new("本地 Qwen4 调优版会占用约 15.5GB 显存（16GB 卡接近上限）；运行期间请尽量关闭其他占显存应用。").size(12.0).color(theme::AMBER)).wrap());
             }
-            if !plan.note.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&plan.note).size(12.5).color(theme::AMBER)).wrap());
-            }
+            ui.label(theme::muted(if save_on_change {
+                "以上方案/模型改动会立即保存到配置；重启守护后生效（可点下方“应用所选方案并重启守护”，或左侧“启动/重启守护”）。"
+            } else {
+                "首次启动向导会立即应用所选模型。"
+            }));
             ui.add_space(8.0);
-            ui.label(RichText::new("模型目录（多厂商 17 个模型；按设备显存/内存评估）").strong());
+            ui.label(RichText::new("下载模型目录（勾选只影响部署/下载，不是方案模型）").strong());
+            ui.add(egui::Label::new(theme::muted("方案实际使用以上方三个下拉为准；这里只用于下载模型或额外勾选要安装的模型。")).wrap());
             let plan_bases = plan.base_ids();
             for m in models::CATALOG {
                 let required = plan_bases.iter().any(|b| b == m.id);
@@ -775,7 +955,7 @@ impl App {
                         }
                     });
                     ui.label(RichText::new(format!("{}（{}）· {} · {}", m.label, m.params, m.vendor, m.category)).strong());
-                    let (badge, color) = if required { ("方案使用", theme::CYAN) }
+                    let (badge, color) = if required { ("已选入方案", theme::CYAN) }
                         else if fits { ("可选 · 适合本机", theme::GREEN) }
                         else { ("当前设备不推荐", theme::AMBER) };
                     ui.label(RichText::new(badge).size(12.0).color(color));
@@ -786,7 +966,7 @@ impl App {
             ui.add_space(4.0);
             ui.label(theme::muted("纯 CPU 别名（qwen3.5:4b-cpu / 2b-cpu / 0.8b-cpu 等）会在部署时从对应基础模型自动派生，不额外下载权重。"));
             let dl = plan.downloads_with_extras(&self.extra_models);
-            ui.label(theme::muted(format!("本次下载清单：{}", dl.join("、"))));
+            ui.label(theme::muted(format!("部署下载清单（方案模型 + 额外勾选）：{}", dl.join("、"))));
         });
     }
 
@@ -929,7 +1109,9 @@ impl App {
     fn finish_onboarding(&mut self, ctx: &egui::Context) -> Result<(), String> {
         self.apply_wizard_edits();
         self.apply_extra_names();
-        self.apply_current_plan();
+        if !self.apply_current_plan() {
+            return Err("每个方案至少需要选择 2 个不同模型（质量/均衡 + 游戏/CPU）".into());
+        }
         save_config(&self.home, &self.cfg).map_err(|e| format!("保存配置失败：{e}"))?;
         let daemon = self.exe_dir.join("llmguardian-daemon.exe");
         let tray = std::env::current_exe().unwrap_or_default();
@@ -1203,7 +1385,7 @@ impl App {
                         ui.add_space(4.0);
                         ui.checkbox(&mut wiz.install_ollama, "安装 / 修复 Ollama（如果已安装则跳过）");
                         ui.add_space(8.0);
-                        self.draw_model_recommendations(ui, true);
+                        self.draw_model_recommendations(ui, true, false);
                         ui.add_space(8.0);
                         let busy = self.job_running.is_some();
                         if ui.add_enabled(!busy, egui::Button::new("开始安装 / 部署所选项")).clicked() {
@@ -1530,25 +1712,26 @@ impl App {
                 Some(p) => { ui.label(RichText::new(format!("✔ 已安装：{}", p.display())).color(theme::GREEN)); }
                 None => { ui.label(RichText::new("未检测到 Ollama").color(theme::AMBER)); }
             }
-            ui.label(theme::muted(format!("当前生效档位：质量 {} ｜ 均衡 {} ｜ 游戏/CPU {}", self.cfg.models.quality.name, self.cfg.models.balanced.name, self.cfg.models.cpu.name)));
-            ui.label(theme::muted("下面会根据本机 GPU 显存/内存给出推荐方案与可用模型；勾选额外想下载的模型即可。"));
+            ui.label(theme::muted(format!("当前配置中保存的模型：质量 {} ｜ 均衡 {} ｜ 游戏/CPU {}", self.cfg.models.quality.name, self.cfg.models.balanced.name, self.cfg.models.cpu.name)));
+            ui.label(theme::muted("方案名称仅表示场景倾向；下方“实际使用的模型”三个下拉是唯一生效来源。改动会立即保存到配置，重启守护后生效。"));
             ui.add_space(6.0);
-            self.draw_model_recommendations(ui, false);
+            self.draw_model_recommendations(ui, true, true);
             ui.add_space(8.0);
             let busy = self.job_running.is_some();
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!busy, egui::Button::new("应用所选方案并重启守护")).clicked() {
-                    self.apply_current_plan();
-                    let label = self.current_plan().label;
-                    if let Err(e) = save_config(&self.home, &self.cfg) {
-                        self.notify(format!("保存配置失败：{e}"), true);
-                    } else if let Err(e) = save_ui_state(&self.home, &self.ui_state) {
-                        self.notify(format!("保存界面状态失败：{e}"), true);
-                    } else {
-                        self.job_running = Some("restart");
-                        self.job_log.push(format!("已应用推荐方案：{label}"));
-                        spawn_restart_daemon(self.tx.clone(), self.home.clone(), self.exe_dir.clone(), self.cfg.clone());
-                        self.notify(format!("已应用推荐方案并重启守护：{label}"), false);
+                    if self.apply_current_plan() {
+                        let label = plan_title(&self.current_plan());
+                        if let Err(e) = save_config(&self.home, &self.cfg) {
+                            self.notify(format!("保存配置失败：{e}"), true);
+                        } else if let Err(e) = save_ui_state(&self.home, &self.ui_state) {
+                            self.notify(format!("保存界面状态失败：{e}"), true);
+                        } else {
+                            self.job_running = Some("restart");
+                            self.job_log.push(format!("已应用方案：{label}"));
+                            spawn_restart_daemon(self.tx.clone(), self.home.clone(), self.exe_dir.clone(), self.cfg.clone());
+                            self.notify(format!("已应用方案并重启守护：{label}"), false);
+                        }
                     }
                 }
                 if ui.add_enabled(!busy, egui::Button::new("安装 / 修复 Ollama")).clicked() {
@@ -1703,4 +1886,17 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(Duration::from_millis(800));
     }
+}
+
+fn option_label(options: &[(String, String)], id: &str) -> String {
+    options.iter()
+        .find(|(x, _)| x == id)
+        .map(|(_, label)| label.clone())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// The UI shows only a role/scenario title for a plan; the concrete models are
+/// always the three selectors under "实际使用的模型（唯一生效来源）".
+fn plan_title(p: &models::Plan) -> String {
+    p.label.split('：').next().unwrap_or(&p.label).trim().to_string()
 }

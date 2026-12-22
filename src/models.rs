@@ -9,6 +9,7 @@
 use crate::config::{Config, ModelSpec};
 use crate::gpu;
 use std::path::Path;
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -16,6 +17,10 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// Locally imported, tuned Qwen4 35B-A3B (Unsloth UD-IQ2_S + 32K ctx) in Ollama.
+/// Not in the public Ollama library; created via `ollama create ... -f Modelfile`.
+pub const TUNED_QWEN4_ID: &str = "qwen4-35b-a3b-tuned:iq2s";
 
 #[derive(Clone, Copy, Debug)]
 pub struct ModelInfo {
@@ -341,6 +346,9 @@ impl Plan {
     pub fn required_downloads(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for name in [&self.quality, &self.balanced, &self.cpu] {
+            // The tuned Qwen4 is a local import (not downloadable from the
+            // Ollama registry); never include it in "download" lists.
+            if name == TUNED_QWEN4_ID { continue; }
             if !out.iter().any(|x| x == name) { out.push(name.clone()); }
         }
         out
@@ -355,11 +363,36 @@ impl Plan {
         out
     }
 
+    /// Replace the plan's three tier models (e.g. user picked 2–3 models in the
+    /// UI) and recompute VRAM thresholds from the selected models.
+    pub fn set_models(&mut self, quality: &str, balanced: &str, cpu: &str) {
+        self.quality = quality.to_string();
+        self.balanced = balanced.to_string();
+        self.cpu = cpu.to_string();
+        self.recompute_thresholds();
+    }
+
+    pub fn recompute_thresholds(&mut self) {
+        self.quality_min_available_gib = min_available_for_model(&self.quality);
+        self.balanced_min_available_gib = min_available_for_model(&self.balanced);
+    }
+
+    /// Number of distinct models used by the three tiers: 2 = quality/balanced
+    /// share one GPU model plus a CPU fallback; 3 = three different models.
+    pub fn distinct_model_count(&self) -> usize {
+        let mut v = vec![self.quality.as_str(), self.balanced.as_str(), self.cpu.as_str()];
+        v.sort_unstable();
+        v.dedup();
+        v.len()
+    }
+
     pub fn apply_to_config(&self, cfg: &mut Config) {
         let mk = |name: &str, force_cpu: bool| ModelSpec {
             name: name.to_string(),
             gpu: if force_cpu { false } else { !name.ends_with("-cpu") },
-            num_ctx: 8192,
+            // The locally tuned Qwen4 runs with 32K context; everything else
+            // (and every CPU alias) keeps the conservative 8K default.
+            num_ctx: if name == TUNED_QWEN4_ID { 32768 } else { 8192 },
         };
         cfg.models.quality = mk(&self.quality, false);
         cfg.models.balanced = mk(&self.balanced, false);
@@ -369,15 +402,98 @@ impl Plan {
     }
 }
 
+fn min_available_for_model(name: &str) -> f64 {
+    if name == TUNED_QWEN4_ID {
+        8.5
+    } else {
+        model(base_id(name)).map(|m| m.min_available_vram_gib).unwrap_or(0.0)
+    }
+}
+
 fn make_plan(id: &'static str, label: &str, quality: &str, balanced: &str, cpu: &str,
              detail: &str, note: &str, recommended: bool) -> Plan {
-    let qmin = model(base_id(quality)).map(|m| m.min_available_vram_gib).unwrap_or(0.0);
-    let bmin = model(base_id(balanced)).map(|m| m.min_available_vram_gib).unwrap_or(0.0);
+    let qmin = min_available_for_model(quality);
+    let bmin = min_available_for_model(balanced);
     Plan {
         id, label: label.to_string(), detail: detail.to_string(), note: note.to_string(), recommended,
         quality: quality.to_string(), balanced: balanced.to_string(), cpu: cpu.to_string(),
         quality_min_available_gib: qmin, balanced_min_available_gib: bmin,
     }
+}
+
+/// Detect whether the tuned Qwen4 has been imported into Ollama. The current
+/// config already naming it counts as present (so the model option is visible even if
+/// the server is still starting); otherwise probe the official Ollama and the
+/// configured upstream for `/api/tags`.
+pub fn tuned_qwen4_present(cfg: &Config) -> bool {
+    if cfg.models.quality.name == TUNED_QWEN4_ID || cfg.models.balanced.name == TUNED_QWEN4_ID {
+        return true;
+    }
+    let mut urls: Vec<String> = Vec::new();
+    for u in [cfg.upstream_url(), "http://127.0.0.1:11434".to_string()] {
+        let u = u.trim_end_matches('/').to_string();
+        if !urls.contains(&u) { urls.push(u); }
+    }
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(700)).no_proxy().build() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    for base in urls {
+        let url = format!("{base}/api/tags");
+        if let Ok(resp) = client.get(&url).send() {
+            if let Ok(v) = resp.json::<serde_json::Value>() {
+                if v.get("models").and_then(|m| m.as_array()).map(|a| {
+                    a.iter().any(|m| m.get("name").and_then(|n| n.as_str()) == Some(TUNED_QWEN4_ID))
+                }).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Dropdown options for a plan's quality or balanced (GPU) slot.
+pub fn plan_gpu_model_options(tuned_present: bool, current: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if tuned_present {
+        out.push((TUNED_QWEN4_ID.to_string(), "本地调优 · Qwen4 35B-A3B（IQ2_S · 32K · 非思考）".into()));
+    }
+    for m in CATALOG {
+        out.push((m.id.to_string(), format!("{} · {}（{}）", m.label, m.vendor, m.id)));
+    }
+    if !out.iter().any(|(id, _)| id == current) {
+        out.insert(0, (current.to_string(), format!("{current}（当前）")));
+    }
+    out
+}
+
+/// Dropdown options for a plan's game/CPU slot. CPU aliases are derived from
+/// the corresponding base model during deployment (no extra weight download).
+pub fn plan_cpu_model_options(current: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for m in CATALOG {
+        if m.cpu_capable {
+            let alias = cpu_alias_for(m.id);
+            out.push((alias.clone(), format!("{} · CPU 专用（{}）", m.label, alias)));
+        }
+    }
+    if !out.iter().any(|(id, _)| id == current) {
+        out.insert(0, (current.to_string(), format!("{current}（当前）")));
+    }
+    out
+}
+
+/// Resolve which plan index the UI should restore:
+/// 1. the plan explicitly saved by the last apply/selection (survives restart),
+/// 2. otherwise the plan whose models match the current config,
+/// 3. otherwise the first plan.
+pub fn select_plan_index(plans: &[Plan], cfg: &Config, saved_plan_id: Option<&str>) -> usize {
+    saved_plan_id
+        .and_then(|id| plans.iter().position(|p| p.id == id))
+        .or_else(|| plans.iter().position(|p| p.matches_config(cfg)))
+        .unwrap_or(0)
 }
 
 /// Generate plans that actually fit the detected hardware. The first plan is
@@ -637,5 +753,92 @@ mod tests {
         assert!(!c.models.quality.gpu);
         assert_eq!(c.models.balanced.name, "qwen3.5:2b-cpu");
         assert_eq!(c.models.cpu.name, "qwen3.5:0.8b-cpu");
+    }
+
+    #[test]
+    fn tuned_qwen4_is_available_without_a_dedicated_plan() {
+        let hw = profile(16.0, 62.0);
+        let plans = plans_for(&hw);
+        assert!(!plans.iter().any(|p| p.id == "qwen4_local"), "no dedicated local-tuned plan");
+        assert!(plan_gpu_model_options(true, "qwen3.5:9b").iter().any(|(id, _)| id == TUNED_QWEN4_ID));
+        let mut c = Config::default();
+        c.models.quality.name = TUNED_QWEN4_ID.into();
+        assert!(tuned_qwen4_present(&c), "config naming the tuned model counts as present");
+    }
+
+    #[test]
+    fn saved_plan_id_wins_over_config_match() {
+        let hw = profile(16.0, 62.0);
+        let plans = plans_for(&hw);
+        let mut c = Config::default();
+        plans[0].apply_to_config(&mut c);
+        // "balanced" is plans[0] on 16GB; customize it to Qwen4 (two models).
+        let mut custom = plans[0].clone();
+        custom.set_models(TUNED_QWEN4_ID, TUNED_QWEN4_ID, "qwen3.5:4b-cpu");
+        let mut plan_list = plans.clone();
+        plan_list[0] = custom.clone();
+        custom.apply_to_config(&mut c);
+        // Both "balanced" (customized) and "light" could match after setup in
+        // theory; the explicitly saved plan id must select the right one.
+        let idx = select_plan_index(&plan_list, &c, Some("balanced"));
+        assert_eq!(plan_list[idx].id, "balanced");
+        assert_eq!(plan_list[idx].quality, TUNED_QWEN4_ID);
+        // Unknown saved id falls back to config match / first.
+        let idx_unknown = select_plan_index(&plan_list, &c, Some("removed-plan"));
+        assert_eq!(plan_list[idx_unknown].id, "balanced");
+        let idx_none = select_plan_index(&plan_list, &c, None);
+        assert_eq!(plan_list[idx_none].id, "balanced");
+        let idx_saved_other = select_plan_index(&plan_list, &c, Some("light"));
+        assert_eq!(plan_list[idx_saved_other].id, "light", "explicit saved plan id wins even if config matches another plan");
+    }
+
+    #[test]
+    fn plan_models_are_customizable_and_thresholds_recompute() {
+        let hw = profile(16.0, 62.0);
+        let mut p = plans_for(&hw).remove(0);
+        assert_eq!(p.quality, "qwen3.5:9b");
+        assert_eq!(p.balanced, "qwen3.5:4b");
+        assert_eq!(p.distinct_model_count(), 3);
+
+        // Three distinct user-picked models.
+        p.set_models("deepseek-r1:14b", "gemma3:12b", "qwen3.5:4b-cpu");
+        assert_eq!(p.distinct_model_count(), 3);
+        let mut c = Config::default();
+        p.apply_to_config(&mut c);
+        assert_eq!(c.models.quality.name, "deepseek-r1:14b");
+        assert_eq!(c.models.balanced.name, "gemma3:12b");
+        assert_eq!(c.models.cpu.name, "qwen3.5:4b-cpu");
+        assert_eq!(c.models.quality.num_ctx, 8192);
+        assert!((c.policy.quality_min_available_gib - 10.0).abs() < 0.01);
+        assert!((c.policy.balanced_min_available_gib - 10.0).abs() < 0.01);
+
+        // Two distinct models: tuned Qwen4 shared by quality/balanced + CPU fallback.
+        p.set_models(TUNED_QWEN4_ID, TUNED_QWEN4_ID, "qwen3.5:4b-cpu");
+        assert_eq!(p.distinct_model_count(), 2);
+        p.apply_to_config(&mut c);
+        assert_eq!(c.models.quality.name, TUNED_QWEN4_ID);
+        assert_eq!(c.models.balanced.name, TUNED_QWEN4_ID);
+        assert_eq!(c.models.quality.num_ctx, 32768);
+        assert_eq!(c.models.balanced.num_ctx, 32768);
+        assert_eq!(c.models.cpu.num_ctx, 8192);
+        assert!(!c.models.cpu.gpu);
+        assert!((c.policy.quality_min_available_gib - 8.5).abs() < 0.01);
+        assert!((c.policy.balanced_min_available_gib - 8.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn plan_model_options_include_tuned_and_cpu_aliases() {
+        let gpu = plan_gpu_model_options(true, "qwen3.5:9b");
+        assert!(gpu.iter().any(|(id, _)| id == TUNED_QWEN4_ID));
+        assert!(gpu.iter().any(|(id, _)| id == "qwen3.5:9b"));
+        assert!(gpu.iter().any(|(id, _)| id == "deepseek-r1:14b"));
+        let gpu_without = plan_gpu_model_options(false, "qwen3.5:9b");
+        assert!(!gpu_without.iter().any(|(id, _)| id == TUNED_QWEN4_ID));
+        let cpu = plan_cpu_model_options("qwen3.5:4b-cpu");
+        assert!(cpu.iter().any(|(id, _)| id == "qwen3.5:4b-cpu"));
+        assert!(cpu.iter().all(|(id, _)| id.ends_with("-cpu")));
+        // Unknown current values stay selectable instead of silently resetting.
+        assert!(plan_gpu_model_options(false, "custom:gpu").iter().any(|(id, _)| id == "custom:gpu"));
+        assert!(plan_cpu_model_options("custom-cpu").iter().any(|(id, _)| id == "custom-cpu"));
     }
 }
